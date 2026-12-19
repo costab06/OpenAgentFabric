@@ -39,10 +39,11 @@ async def test_terminal_reconciliation_requires_original_message_identity():
         assert await reconcile(first) is True
         assert await bus.get_pending_message(stream, group, first) is None
 
+        # LIM-02 fix: a verified duplicate (same event_id, same content in stream)
+        # is now ACKed instead of raising OAF_TERMINAL_MESSAGE_ID_MISMATCH.
         duplicate = await pending(event_id)
-        with pytest.raises(ResponseError, match="OAF_TERMINAL_MESSAGE_ID_MISMATCH"):
-            await reconcile(duplicate)
-        assert await bus.get_pending_message(stream, group, duplicate) is not None
+        assert await reconcile(duplicate) is True
+        assert await bus.get_pending_message(stream, group, duplicate) is None
 
         other_id = str(uuid4())
         other = await pending(other_id)

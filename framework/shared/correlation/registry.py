@@ -84,10 +84,12 @@ class CorrelationRegistry:
         )
 
         # NX prevents overwriting an existing record.
+        # EX establishes the initial retention window; refresh() extends it on commit.
         await self.redis.set(
             self._key(correlation_id),
             record.model_dump_json(),
             nx=True,
+            ex=self.ttl_seconds,
         )
 
         stored = await self.get(correlation_id)
@@ -111,7 +113,18 @@ class CorrelationRegistry:
         return CorrelationRecord.model_validate_json(value)
 
     async def refresh(self, correlation_id: UUID) -> bool:
-        return bool(await self.redis.exists(self._key(correlation_id)))
+        """Extend the correlation record retention window.
+
+        Called after a successful commit to retain metadata for replay and
+        recovery within the configured TTL from the last successful activity.
+        Returns True if the record exists and the TTL was extended.
+
+        Correlation records expire ``ttl_seconds`` after the last refresh.
+        Records for workflows that never commit expire ``ttl_seconds`` after
+        creation. After expiry, re-delivery of the same trigger requires the
+        caller to re-create the correlation record.
+        """
+        return bool(await self.redis.expire(self._key(correlation_id), self.ttl_seconds))
 
     async def exists(self, correlation_id: UUID) -> bool:
         return bool(

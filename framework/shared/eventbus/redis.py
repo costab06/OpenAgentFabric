@@ -47,6 +47,32 @@ local terminal_state = redis.call('GET', terminal_key)
 if terminal_state == 'committed' then
     local original_message = redis.call('GET', terminal_message_key)
     if original_message and original_message ~= message_id then
+        -- A different message_id delivered the same event_id. Verify content
+        -- identity from the stream and ACK this delivery if it matches.
+        local source2 = redis.call('XRANGE', stream, message_id, message_id)
+        if #source2 == 1 then
+            local serialized2 = nil
+            for i = 1, #source2[1][2], 2 do
+                if source2[1][2][i] == 'event' then serialized2 = source2[1][2][i+1] break end
+            end
+            if serialized2 then
+                local ok2, ev2 = pcall(cjson.decode, serialized2)
+                if ok2 and type(ev2) == 'table' and ev2.event_id == expected_event_id then
+                    -- Verified duplicate delivery of a committed event.
+                    if expected_consumer ~= '' then
+                        local pending2 = redis.call('XPENDING', stream, group, message_id, message_id, 1)
+                        if #pending2 == 1 and pending2[1][2] == expected_consumer then
+                            redis.call('XACK', stream, group, message_id)
+                            redis.call('DEL', KEYS[3])
+                        end
+                    else
+                        redis.call('XACK', stream, group, message_id)
+                        redis.call('DEL', KEYS[3])
+                    end
+                    return 0
+                end
+            end
+        end
         return redis.error_reply('OAF_TERMINAL_MESSAGE_ID_MISMATCH')
     end
     return 0
@@ -411,7 +437,32 @@ if not terminal_message then
     return redis.error_reply('OAF_TERMINAL_MESSAGE_ID_MISSING')
 end
 if terminal_message ~= message_id then
-    return redis.error_reply('OAF_TERMINAL_MESSAGE_ID_MISMATCH')
+    -- A different message_id delivered the original commit. Verify that
+    -- this delivery carries the same event identity before ACKing.
+    local src = redis.call('XRANGE', stream, message_id, message_id)
+    if #src ~= 1 then
+        return redis.error_reply('OAF_SOURCE_NOT_FOUND')
+    end
+    local ser = nil
+    for i = 1, #src[1][2], 2 do
+        if src[1][2][i] == 'event' then ser = src[1][2][i+1] break end
+    end
+    if not ser then
+        return redis.error_reply('OAF_SOURCE_EVENT_MISSING')
+    end
+    local ok, ev = pcall(cjson.decode, ser)
+    if not ok or type(ev) ~= 'table' or ev.event_id ~= expected_event_id then
+        return redis.error_reply('OAF_TERMINAL_MESSAGE_ID_MISMATCH')
+    end
+    -- Verified duplicate: same event_id, different Redis delivery.
+    local pending_dup = redis.call('XPENDING', stream, group, message_id, message_id, 1)
+    if #pending_dup ~= 1 then return 0 end
+    if pending_dup[1][2] ~= expected_consumer then
+        return redis.error_reply('OAF_CONSUMER_OWNERSHIP_MISMATCH')
+    end
+    redis.call('XACK', stream, group, message_id)
+    redis.call('DEL', attempt_key)
+    return 1
 end
 local pending = redis.call('XPENDING', stream, group, message_id, message_id, 1)
 if #pending ~= 1 then
@@ -438,6 +489,76 @@ local ok, event = pcall(cjson.decode, serialized)
 if not ok or type(event) ~= 'table' or event.event_id ~= expected_event_id then
     return redis.error_reply('OAF_SOURCE_EVENT_ID_MISMATCH')
 end
+redis.call('XACK', stream, group, message_id)
+redis.call('DEL', attempt_key)
+return 1
+"""
+
+
+RECONSTRUCT_COMMITTED_SCRIPT = """
+-- Reconstruct terminal markers when a completed step record establishes prior
+-- completion but the terminal key is absent (e.g. after partial Redis data loss).
+--
+-- Evidence requirement: the caller must verify that the step record status is
+-- 'completed' and that result.event_id matches the source event before invoking.
+-- This script performs a final atomic check: source event must still be pending
+-- under the expected consumer so that ownership is confirmed and the XACK is
+-- attributed to this delivery.
+--
+-- Returns 1 on successful reconstruction and ACK.
+-- Returns OAF_ALREADY_DEAD_LETTERED if the event was dead-lettered.
+-- Returns OAF_SOURCE_NOT_PENDING / OAF_CONSUMER_OWNERSHIP_MISMATCH if the
+-- message is no longer pending or owned by this consumer.
+-- Returns OAF_SOURCE_NOT_FOUND / OAF_SOURCE_EVENT_ID_MISMATCH if the stream
+-- entry is absent or carries a different event_id.
+
+local stream = KEYS[1]
+local terminal_key = KEYS[2]
+local terminal_message_key = KEYS[3]
+local attempt_key = KEYS[4]
+local group = ARGV[1]
+local message_id = ARGV[2]
+local expected_event_id = ARGV[3]
+local expected_consumer = ARGV[4]
+
+local terminal = redis.call('GET', terminal_key)
+if terminal == 'dead_lettered' then
+    return redis.error_reply('OAF_ALREADY_DEAD_LETTERED')
+end
+if terminal == 'committed' then
+    -- Reconstructed by a concurrent recovery path; signal the caller.
+    return redis.error_reply('OAF_ALREADY_COMMITTED')
+end
+
+-- Verify pending ownership.
+local pending = redis.call('XPENDING', stream, group, message_id, message_id, 1)
+if #pending ~= 1 then
+    return redis.error_reply('OAF_SOURCE_NOT_PENDING')
+end
+if expected_consumer ~= '' and pending[1][2] ~= expected_consumer then
+    return redis.error_reply('OAF_CONSUMER_OWNERSHIP_MISMATCH')
+end
+
+-- Verify source event identity.
+local source = redis.call('XRANGE', stream, message_id, message_id)
+if #source ~= 1 then
+    return redis.error_reply('OAF_SOURCE_NOT_FOUND')
+end
+local serialized = nil
+for i = 1, #source[1][2], 2 do
+    if source[1][2][i] == 'event' then serialized = source[1][2][i+1] break end
+end
+if not serialized then
+    return redis.error_reply('OAF_SOURCE_EVENT_MISSING')
+end
+local ok, event = pcall(cjson.decode, serialized)
+if not ok or type(event) ~= 'table' or event.event_id ~= expected_event_id then
+    return redis.error_reply('OAF_SOURCE_EVENT_ID_MISMATCH')
+end
+
+-- Reconstruct terminal markers from step-record evidence and ACK.
+redis.call('SET', terminal_key, 'committed')
+redis.call('SET', terminal_message_key, message_id)
 redis.call('XACK', stream, group, message_id)
 redis.call('DEL', attempt_key)
 return 1
@@ -876,6 +997,47 @@ class RedisEventBus(EventBus):
             f"oaf:terminal:{stream}:{group}:{source_event_id}",
             self._attempt_key(stream, group, message_id),
             self._terminal_message_key(stream, group, source_event_id),
+            group,
+            message_id,
+            str(source_event_id),
+            consumer,
+        )
+        return bool(result)
+
+    async def reconstruct_committed_terminal(
+        self,
+        stream: str,
+        group: str,
+        message_id: str,
+        source_event_id,
+        consumer: str,
+    ) -> bool:
+        """Reconstruct terminal markers from step-record evidence after partial data loss.
+
+        Called when a step record status is 'completed' but no terminal marker exists
+        (e.g. partial Redis flush deleted the terminal key while the step record survived).
+        The step record's presence is sufficient evidence of prior completion — both are
+        written atomically by ATOMIC_COMMIT_SCRIPT.
+
+        The script verifies pending ownership and source event_id before writing the
+        terminal markers, so a concurrent recovery attempt from a different worker will
+        fail safely (OAF_CONSUMER_OWNERSHIP_MISMATCH or OAF_ALREADY_COMMITTED).
+
+        Returns True on successful reconstruction.
+        Raises ResponseError for OAF_ALREADY_DEAD_LETTERED, OAF_SOURCE_NOT_PENDING,
+        OAF_CONSUMER_OWNERSHIP_MISMATCH, OAF_SOURCE_NOT_FOUND, OAF_SOURCE_EVENT_ID_MISMATCH.
+        Raises ResponseError for OAF_ALREADY_COMMITTED when a concurrent recovery path
+        completed first — caller should fall through to reconcile_terminal_pending.
+        """
+        if not consumer:
+            raise ValueError("consumer must not be empty")
+        result = await self.redis.eval(
+            RECONSTRUCT_COMMITTED_SCRIPT,
+            4,
+            stream,
+            f"oaf:terminal:{stream}:{group}:{source_event_id}",
+            self._terminal_message_key(stream, group, source_event_id),
+            self._attempt_key(stream, group, message_id),
             group,
             message_id,
             str(source_event_id),

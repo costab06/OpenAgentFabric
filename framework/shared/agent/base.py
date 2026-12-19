@@ -1,5 +1,6 @@
 
 import asyncio
+import contextvars
 import logging
 import hashlib
 
@@ -15,6 +16,14 @@ from shared.workflow.registry import StepRegistry, StepCommit, StepConflict
 
 
 logger = logging.getLogger(__name__)
+
+# Passes the current step claim token from process_message to handle_event
+# implementations without changing the public handle_event signature.
+# Callers that require attempt-isolated checkpoint namespaces (e.g. LangGraph)
+# read this ContextVar to construct a thread_id that is unique per OAF attempt.
+_current_step_token: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_current_step_token", default=""
+)
 
 
 class ProcessingOwnershipLost(Exception):
@@ -342,6 +351,19 @@ class BaseAgent(ABC):
                 matches = result.get("event_id") == str(event.event_id)
                 if terminal == "committed" and not matches:
                     raise StepConflict("Terminal commit lacks matching durable step record")
+                if terminal == "committed" and matches:
+                    # Verify content identity. event_id reuse with a different payload
+                    # is a protocol violation — event_id must be immutable per OAF
+                    # contract (LIM-02).
+                    current_fingerprint = hashlib.sha256(
+                        event.model_dump_json().encode("utf-8")
+                    ).hexdigest()
+                    stored_fingerprint = (record or {}).get("fingerprint")
+                    if stored_fingerprint and current_fingerprint != stored_fingerprint:
+                        raise StepConflict(
+                            f"OAF_CONTENT_CONFLICT: event_id {event.event_id} "
+                            "reused with conflicting content"
+                        )
                 if terminal == "dead_lettered" and matches:
                     raise StepConflict("Completed step conflicts with dead-lettered state")
                 await self.event_bus.reconcile_terminal_pending(
@@ -387,9 +409,6 @@ class BaseAgent(ABC):
                 # Leave pending for reclaim after the active lease expires.
                 return
             if claim.status == "completed":
-                # A durable step record is only sufficient for replay when it
-                # identifies this source event and the eventbus terminal marker
-                # confirms the atomic publication/ACK transaction.
                 record = await self.step_registry.get(
                     event.correlation_id, str(self.name), step,
                 )
@@ -397,20 +416,56 @@ class BaseAgent(ABC):
                 terminal = await self.event_bus.get_terminal_state(
                     self.stream, self.group, event.event_id,
                 )
-                if result.get("event_id") != str(event.event_id) or terminal != "committed":
+                if result.get("event_id") != str(event.event_id):
+                    # Step record identity does not match source event — the
+                    # disposition is unknown. Quarantine: raising prevents both
+                    # silent data loss (treating as done) and silent duplication
+                    # (retrying). Operator must resolve before reprocessing.
                     raise StepConflict(
-                        "Completed step lacks verified atomic event commit"
+                        "OAF_AMBIGUOUS_COMPLETION: completed step identity "
+                        "does not match source event"
                     )
-                # Reconcile a stale PEL entry without rerunning the handler.
-                # Redis atomically verifies ownership, identity, and marker.
-                await self.event_bus.reconcile_terminal_pending(
-                    stream=self.stream,
-                    group=self.group,
-                    message_id=message_id,
-                    source_event_id=event.event_id,
-                    consumer=self.consumer,
-                )
-                return
+                if terminal == "committed":
+                    # Normal replay: reconcile PEL entry without rerunning handler.
+                    await self.event_bus.reconcile_terminal_pending(
+                        stream=self.stream,
+                        group=self.group,
+                        message_id=message_id,
+                        source_event_id=event.event_id,
+                        consumer=self.consumer,
+                    )
+                    return
+                if terminal == "dead_lettered":
+                    raise StepConflict(
+                        "Completed step conflicts with dead-lettered terminal marker"
+                    )
+                # terminal is None: partial Redis data loss (LIM-01).
+                # The completed step record and matching result.event_id establish
+                # sufficient evidence of prior completion — ATOMIC_COMMIT_SCRIPT
+                # writes the step=completed and terminal=committed atomically, so
+                # the step record surviving means the commit did execute.
+                # Reconstruct terminal markers from this evidence.
+                try:
+                    await self.event_bus.reconstruct_committed_terminal(
+                        stream=self.stream,
+                        group=self.group,
+                        message_id=message_id,
+                        source_event_id=event.event_id,
+                        consumer=self.consumer,
+                    )
+                    return
+                except Exception as exc:
+                    if "OAF_ALREADY_COMMITTED" in str(exc):
+                        # Concurrent recovery path reconstructed first; reconcile PEL.
+                        await self.event_bus.reconcile_terminal_pending(
+                            stream=self.stream,
+                            group=self.group,
+                            message_id=message_id,
+                            source_event_id=event.event_id,
+                            consumer=self.consumer,
+                        )
+                        return
+                    raise
 
             processing_task = asyncio.current_task()
             ownership_lost = asyncio.Event()
@@ -458,9 +513,11 @@ class BaseAgent(ABC):
                             f"{event.correlation_id}"
                         )
 
-                    downstream_events = await self.handle_event(
-                        event
-                    )
+                    _token_reset = _current_step_token.set(claim.token)
+                    try:
+                        downstream_events = await self.handle_event(event)
+                    finally:
+                        _current_step_token.reset(_token_reset)
 
                     self._validate_downstream(
                         event,

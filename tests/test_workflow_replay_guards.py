@@ -17,7 +17,9 @@ class Agent(BaseAgent):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("terminal,result,should_raise", [
     ("committed", True, False),
-    (None, True, True),
+    # LIM-01 fix: step=completed + terminal=absent + event_id match → reconstruct,
+    # not StepConflict. Handler is not called; commit is not called.
+    (None, True, False),
     ("dead_lettered", True, True),
     ("committed", False, True),
 ])
